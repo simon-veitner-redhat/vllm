@@ -18,8 +18,11 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     requant_block_fp8_to_ue8m0,
 )
+from vllm.distributed.weight_transfer.base import ParamMeta
 from vllm.model_executor.model_loader.reload import (
     finish_reload,
+    load_planned,
+    plan_loads,
     record_metadata_for_reloading,
     start_reload,
 )
@@ -287,6 +290,40 @@ class _Model(torch.nn.Module):
         super().__init__()
         self.experts = _experts()
 
+    def load_weights(self, weights):
+        loaded = set()
+        for name, tensor in weights:
+            if name.startswith("shared_experts."):
+                loaded.add(self.experts.load_shared_expert_weight(name, tensor))
+            else:
+                rel = name.removeprefix("experts.")
+                loaded.update(
+                    f"experts.{p}" for p in self.experts.load_weights([(rel, tensor)])
+                )
+        return loaded
+
+
+def _all_tensors(ckpt, shared_ckpt) -> list[tuple[str, torch.Tensor]]:
+    tensors: list[tuple[str, torch.Tensor]] = []
+    for e in range(NUM_EXPERTS):
+        for suffix, w13, w2 in (
+            ("weight", ckpt["w13_weight"], ckpt["w2_weight"]),
+            ("weight_scale_inv", ckpt["w13_weight_scale_inv"], ckpt["w2_weight_scale_inv"]),
+        ):
+            half = w13.shape[1] // 2
+            tensors.append((f"experts.{e}.gate_proj.{suffix}", w13[e, :half]))
+            tensors.append((f"experts.{e}.up_proj.{suffix}", w13[e, half:]))
+            tensors.append((f"experts.{e}.down_proj.{suffix}", w2[e]))
+    for suffix, l1, l2 in (
+        ("weight", shared_ckpt["w13"][0], shared_ckpt["w2"][0]),
+        ("weight_scale_inv", shared_ckpt["s13"][0], shared_ckpt["s2"][0]),
+    ):
+        half = l1.shape[0] // 2
+        tensors.append((f"shared_experts.gate_proj.{suffix}", l1[:half]))
+        tensors.append((f"shared_experts.up_proj.{suffix}", l1[half:]))
+        tensors.append((f"shared_experts.down_proj.{suffix}", l2))
+    return tensors
+
 
 @pytest.mark.parametrize(
     "sm90",
@@ -297,11 +334,11 @@ class _Model(torch.nn.Module):
         ),
     ],
 )
-@pytest.mark.parametrize("mode", ["layerwise", "direct"])
+@pytest.mark.parametrize("mode", ["layerwise", "direct", "planned"])
 def test_reload_requantizes_into_the_kernel_tensors(monkeypatch, mode, sm90):
     """A reload writes the block-FP8 shards and finishes with the experts'
     process_weights_after_loading; the kernel tensors keep their storage."""
-    monkeypatch.setenv("VLLM_RELOAD_MODE", mode)
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "layerwise" if mode == "layerwise" else "direct")
     monkeypatch.setattr(
         current_platform, "is_device_capability", lambda cap, **_: sm90 and cap == 90
     )
@@ -322,18 +359,31 @@ def test_reload_requantizes_into_the_kernel_tensors(monkeypatch, mode, sm90):
     _assert_layout(_shared(experts), _expected_shared(shared_ckpt, sm90), sm90)
     storage = {n: p.data_ptr() for n, p in experts.named_parameters()}
 
-    ckpt, shared_ckpt = _checkpoint(seed=1), _shared_checkpoint(seed=1)
-    start_reload(model)
-    _load_shuffled(experts, ckpt, seed=1)
-    _load_shared(experts, shared_ckpt)
-    # Every loaded tensor is in, so the layer is not meta any more: the derived
-    # kernel scales do not count as missing loads.
-    assert not experts.w13_weight.is_meta
-    finish_reload(model, model_config, device)
-
-    _assert_layout(_routed(experts), _expected_routed(ckpt, sm90), sm90)
-    _assert_layout(_shared(experts), _expected_shared(shared_ckpt, sm90), sm90)
-    assert {n: p.data_ptr() for n, p in experts.named_parameters()} == storage
+    plan = None
+    for seed in (1, 2) if mode == "planned" else (1,):
+        ckpt, shared_ckpt = _checkpoint(seed=seed), _shared_checkpoint(seed=seed)
+        start_reload(model)
+        if mode == "planned":
+            weights = _all_tensors(ckpt, shared_ckpt)
+            if plan is None:
+                plan = plan_loads(
+                    model,
+                    [ParamMeta(n, t.dtype, tuple(t.shape)) for n, t in weights],
+                )
+                assert {n: e.reason for n, e in plan.entries.items() if e.writes is None} == {}
+            load_planned(model, plan, weights)
+        else:
+            _load_shuffled(experts, ckpt, seed=seed)
+            _load_shared(experts, shared_ckpt)
+            # Every loaded tensor is in, so the layer is not meta any more: the derived
+            # kernel scales do not count as missing loads.
+            assert not experts.w13_weight.is_meta
+        finish_reload(model, model_config, device)
+        # A second call leaves the kernel tensors as they are.
+        experts.process_weights_after_loading()
+        _assert_layout(_routed(experts), _expected_routed(ckpt, sm90), sm90)
+        _assert_layout(_shared(experts), _expected_shared(shared_ckpt, sm90), sm90)
+        assert {n: p.data_ptr() for n, p in experts.named_parameters()} == storage
 
 
 def test_sm90_eplb_views_cover_padded_block_scales(monkeypatch):

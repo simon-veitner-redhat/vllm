@@ -42,6 +42,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kNvfp4DynamicToken,
 )
+from vllm.model_executor.model_loader.reload.direct import was_directly_loaded
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
@@ -792,6 +793,31 @@ class DeepGemmMegaMoEExperts(nn.Module):
         if (fmt.sm90 or fmt.stages_block_scales) and not loaded_weight.is_meta:
             (self._new_scales if is_scale else self._new_weights).add((None, shard_id))
 
+    def _mark_directly_loaded_shards(self) -> None:
+        """Record shards written straight into storage by a load plan."""
+        fmt = self.weight_format
+        if fmt.stages_block_scales:
+            scale_suffix = "weight_scale_inv"
+            groups: list[tuple[Iterable[int | None], str, tuple[str, ...]]] = [
+                (range(self.num_local_experts), "w13", ("w1", "w3")),
+                (range(self.num_local_experts), "w2", ("w2",)),
+            ]
+        elif fmt.sm90 and self.has_fused_shared_experts:
+            scale_suffix = "weight_scale"
+            groups = []
+        else:
+            return
+        if self.has_fused_shared_experts:
+            groups += [
+                ([None], "shared_l1", ("w1", "w3")),
+                ([None], "shared_l2", ("w2",)),
+            ]
+        for experts, prefix, shards in groups:
+            if was_directly_loaded(getattr(self, f"{prefix}_weight")):
+                self._new_weights.update((e, s) for e in experts for s in shards)
+            if was_directly_loaded(getattr(self, f"{prefix}_{scale_suffix}")):
+                self._new_scales.update((e, s) for e in experts for s in shards)
+
     @torch.no_grad()
     def _convert_new_shards(self) -> None:
         """Convert the shards loaded since the last call to the kernel format.
@@ -812,6 +838,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
             ValueError: If a shard's weight or scale loaded without the other.
 
         """
+        self._mark_directly_loaded_shards()
         unpaired = self._new_weights ^ self._new_scales
         if unpaired:
             raise ValueError(

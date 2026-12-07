@@ -851,6 +851,41 @@ def test_deep_gemm_mega_moe_sm90_requantizes_reloaded_shared_shards(monkeypatch)
             load(name)
         assert all(map(torch.equal, load(*everything), clean))
 
+    # Planned direct reloads bypass shared_weight_loader and reuse one LoadPlan.
+    from vllm.distributed.weight_transfer.base import ParamMeta
+    from vllm.model_executor.model_loader.reload import (
+        finish_reload,
+        load_planned,
+        plan_loads,
+        start_reload,
+    )
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
+    model_config = SimpleNamespace(
+        word_embeddings_untied_by_checkpoint=False, quantization=None
+    )
+    wrapper = torch.nn.Module()
+    wrapper.experts = experts
+    wrapper.load_weights = lambda weights: {
+        experts.load_shared_expert_weight(n, t) for n, t in weights
+    }
+    planned_weights = [
+        (f"shared_experts.{n}", shards[n.partition(".")[0]][n.endswith("weight_scale")])
+        for n in everything
+    ]
+    process_weights_after_loading(wrapper, model_config, torch.device("cpu"))
+    metas = [ParamMeta(n, t.dtype, tuple(t.shape)) for n, t in planned_weights]
+    plan = None
+    for _ in range(2):
+        start_reload(wrapper)
+        if plan is None:
+            plan = plan_loads(wrapper, metas)
+            assert all(e.writes is not None for e in plan.entries.values())
+        load_planned(wrapper, plan, planned_weights)
+        finish_reload(wrapper, model_config, torch.device("cpu"))
+        assert all(map(torch.equal, load(), clean))
+
 
 def _fake_deep_gemm(with_shared: bool):
     def old_buffer(group): ...

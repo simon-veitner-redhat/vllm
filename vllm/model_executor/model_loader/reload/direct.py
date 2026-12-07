@@ -23,6 +23,7 @@ owner's `begin`.
 """
 
 from collections.abc import Iterator
+from contextvars import ContextVar
 from fnmatch import fnmatchcase
 
 import torch
@@ -49,7 +50,18 @@ __all__ = [
     "record_checkpoint_layout",
     "reloads_directly",
     "track_loaded_params",
+    "was_directly_loaded",
 ]
+
+_directly_loaded_tensors: ContextVar[frozenset[int]] = ContextVar(
+    "directly_loaded_tensors", default=frozenset()
+)
+
+
+def was_directly_loaded(tensor: torch.Tensor) -> bool:
+    """Whether `finish_direct_reload` is finalizing a reload that wrote
+    `tensor` directly (e.g. through a load plan), bypassing `weight_loader`."""
+    return id(tensor) in _directly_loaded_tensors.get()
 
 
 # Loader metadata post-load processing may retag on a kept parameter (AWQ
@@ -179,6 +191,9 @@ def mark_loaded(model: torch.nn.Module, name: str) -> None:
     names = model.__dict__.get("_loaded_params")
     if names is not None:
         names.add(name)
+    direct = model.__dict__.get("_direct_loaded_params")
+    if direct is not None:
+        direct.add(name)
 
 
 def _check_update_complete(model: torch.nn.Module, model_config: ModelConfig) -> None:
@@ -349,6 +364,7 @@ def begin_direct_reload(model: torch.nn.Module) -> None:
 
     # nothing above modified the model
     model._direct_reload_begun = True  # one finish per begin
+    model._direct_loaded_params = set()
     track_loaded_params(model)
     for t, view in views:
         t.data = view  # no zeroing: the full sync rewrites the checkpoint region
@@ -380,6 +396,7 @@ def finish_direct_reload(
         raise RuntimeError(
             "direct reload: finish without a begin; start a new full update"
         )
+    direct_loaded = model.__dict__.pop("_direct_loaded_params", ())
     _check_update_complete(model, model_config)
     if device.type != "cpu":
         torch.accelerator.synchronize()  # engines may write on other streams
@@ -391,4 +408,17 @@ def finish_direct_reload(
         if isinstance(getattr(module, "quant_method", None), QuantizeMethodBase):
             module.__dict__.pop("_already_called_process_weights_after_loading", None)
 
-    process_weights_after_loading(model, model_config, device)
+    directly_loaded_ids: frozenset[int] = frozenset()
+    if direct_loaded:
+        tensors: dict[str, torch.Tensor] = dict(
+            model.named_parameters(remove_duplicate=False)
+        )
+        tensors.update(model.named_buffers(remove_duplicate=False))
+        directly_loaded_ids = frozenset(
+            id(t) for name in direct_loaded if (t := tensors.get(name)) is not None
+        )
+    token = _directly_loaded_tensors.set(directly_loaded_ids)
+    try:
+        process_weights_after_loading(model, model_config, device)
+    finally:
+        _directly_loaded_tensors.reset(token)
