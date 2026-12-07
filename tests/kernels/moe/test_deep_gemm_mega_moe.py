@@ -13,6 +13,7 @@ import torch.nn.functional as F
 from vllm.config.load import LoadConfig
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_BF16,
+    MEGA_MOE_FP8_BLOCK,
     MEGA_MOE_FP8_BLOCK_SM90,
     MEGA_MOE_MXFP4,
     MEGA_MOE_MXFP4_SM90,
@@ -959,6 +960,26 @@ def _fake_deep_gemm(with_shared: bool):
             True,
             False,
         ),
+        (
+            MEGA_MOE_FP8_BLOCK,
+            torch.float8_e4m3fn,
+            torch.float32,
+            (128, 128),
+            128,
+            True,
+            True,
+        ),
+        (MEGA_MOE_FP8_BLOCK, torch.float8_e4m3fn, torch.uint8, (1, 32), 128, True, False),
+        # 1x128 FP32 scales cannot stage into 128x128 weight_scale_inv.
+        (
+            MEGA_MOE_FP8_BLOCK_SM90,
+            torch.float8_e4m3fn,
+            torch.float32,
+            (1, 128),
+            128,
+            True,
+            False,
+        ),
     ],
 )
 def test_deep_gemm_mega_moe_decides_shared_fusion_at_construction(
@@ -994,6 +1015,12 @@ def test_deep_gemm_mega_moe_decides_shared_fusion_at_construction(
     if fused:
         assert experts.shared_spec in weight_format.shared
         assert experts.shared_l1_weight.dtype == weight_dtype
+        if weight_format.stages_block_scales:
+            expected_scale_dtype = torch.float32 if weight_format.sm90 else torch.int32
+            assert experts.shared_l1_weight_scale.dtype == expected_scale_dtype
+            assert hasattr(experts, "shared_l1_weight_scale_inv")
+            if not weight_format.sm90:
+                assert experts.shared_l1_weight_scale.shape == (2 * shared_size, 256 // 128)
 
 
 def test_deep_gemm_mega_moe_rejects_unsupported_activation():

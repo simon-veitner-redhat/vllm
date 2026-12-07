@@ -201,7 +201,9 @@ MEGA_MOE_BF16 = MegaMoEWeightFormat(
     activations=frozenset({"swiglu"}),
 )
 # Requantized to MXFP8 after loading, exactly for power-of-two block scales.
-MEGA_MOE_FP8_BLOCK = replace(MEGA_MOE_MXFP8, name="fp8_block")
+MEGA_MOE_FP8_BLOCK = replace(
+    MEGA_MOE_MXFP8, name="fp8_block", shared=(_FP8_BLOCK_WEIGHT,)
+)
 MEGA_MOE_MXFP4_SM90 = replace(
     MEGA_MOE_MXFP4,
     hidden_quant=QuantKey(
@@ -307,6 +309,11 @@ def _matches_weight_spec(linear: nn.Module, spec: MegaMoEWeightSpec) -> bool:
     scale_dtypes = {spec.scale_dtype}
     if spec.scale_dtype == torch.float8_e8m0fnu:
         scale_dtypes.add(torch.uint8)
+    if spec.scale_dtype == torch.float32:
+        return scale.dtype == torch.float32 and (scale_rows, scale_cols) == (
+            rows // 128,
+            cols // 128,
+        )
     return (
         scale.dtype in scale_dtypes
         and rows % scale_rows == 0
@@ -471,7 +478,9 @@ class DeepGemmMegaMoEExperts(nn.Module):
         elif spec is None:
             scale = _linear_weight_scale(gate_up)
             supported = ", ".join(
-                f"{s.dtype}{' with 1x32 UE8M0 scales' if s.scale_group_k else ''}"
+                f"{s.dtype} with 128x128 FP32 scales"
+                if s.scale_dtype == torch.float32
+                else f"{s.dtype}{' with 1x32 UE8M0 scales' if s.scale_group_k else ''}"
                 for s in self.weight_format.shared
             )
             reason = (
@@ -548,8 +557,10 @@ class DeepGemmMegaMoEExperts(nn.Module):
         if self.shared_spec is not None:
             # The shared expert has the layout of one routed expert slice.
             s = i * self.num_shared_experts
-            self._register_weight("shared_l1", (2 * s, h), self.shared_spec)
-            self._register_weight("shared_l2", (h, s), self.shared_spec)
+            # SM100 block-FP8 shared experts requantize into the MXFP8 kernel layout.
+            shared_spec = fmt.routed if fmt.stages_block_scales else self.shared_spec
+            self._register_weight("shared_l1", (2 * s, h), shared_spec)
+            self._register_weight("shared_l2", (h, s), shared_spec)
 
     def _register_weight(
         self, name: str, shape: tuple[int, ...], spec: MegaMoEWeightSpec
